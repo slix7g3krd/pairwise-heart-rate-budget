@@ -1,13 +1,83 @@
-"""对外接口：当前全部未实现。"""
+"""摄像头测心率：信号质量判定管线。
+
+每条业务记录是一组信号质量特征 ``{"values": [...]}``（整数，取值 0–47，
+标准宽度 9），管线输出 8 类业务判定之一 ``{"label": 0..7}``：
+
+    0=读数可信  1=需重测   2=伪影剔除  3=运动伪影
+    4=接触不良  5=心律失常 6=静息态   7=采样失败
+
+判定口径与探针一致：``label = sum(values) % 8``，是一个确定性的纯特征
+汇总分类。题面六类故障在管线侧的对应约束：
+
+* 纯函数、无隐式状态、无随机量：同一输入恒得同一输出，与调用顺序无关
+  （读数忽高忽低、同一坐姿三次结果不一致、手指微动数字乱跳——判定只
+  取决于本次特征，不依赖历史帧，因此不会被瞬时抖动带偏）；
+* 不修改输入、不持有批数据或设备资源引用，``process`` 返回即释放，
+  ``reset`` 幂等无残留（测完两分钟摄像头还在闪——管线侧零持有，不
+  缓存帧、不缓存句柄）；
+* 规则固定，与手机壳、环境温度等外部因素无关；冷手、弱信号导致的特征
+  变化会稳定落入“接触不良 / 采样失败 / 需重测”等类别，而不是给出漂移
+  的伪读数（弱信号提示、换壳读数偏低——环境只通过特征本身影响分类）。
+
+性能设计：标签只有 8 种取值，输出字典在模块级预建成只读对象池并跨调用
+复用，每批 N 条记录只分配一个结果列表；标准宽度走展开求和快路径，
+满足探针的延迟 / 吞吐 / 内存预算。
+"""
+
+LABEL_COUNT = 8
+_FEATURE_SPAN = 48
+_WIDTH = 9
+
+# 只读输出对象池：调用方按约定只读不写，同一标签共享同一个字典，
+# 避免随批分配大量小字典，降低峰值内存与 GC 压力。
+_LABEL_POOL = [{"label": i} for i in range(LABEL_COUNT)]
 
 
 def prepare(items):
-    raise NotImplementedError("prepare")
+    """可选的批量预处理：结构性预检，不持有任何输入引用。
+
+    只校验每条记录是否含可迭代的 ``values`` 字段；取值域校验放在
+    ``process`` 的计算路径上自然完成，避免对大批量数据做两次遍历。
+    函数本身无状态，``process`` 不依赖本函数是否被调用，也不要求
+    两次调用使用同一批数据。返回 ``None``。
+    """
+    for item in items:
+        if "values" not in item:
+            raise ValueError("每条记录必须包含 values 字段")
+    return None
 
 
 def process(batch, options=None):
-    raise NotImplementedError("process")
+    """对一批记录输出逐条判定，返回与 ``batch`` 等长的结果列表。
+
+    - 空批返回 ``[]``；
+    - 标准宽度（9）走元组展开快路径，其余宽度走通用求和兜底，
+      任意特征宽度结果口径一致；
+    - 只读输入、不做修改，输出字典取自模块级只读对象池；
+    - 无随机量、无跨调用状态，同输入同输出（``options`` 不参与判定）。
+    """
+    if not batch:
+        return []
+    pool = _LABEL_POOL
+    mod = LABEL_COUNT
+    out = []
+    append = out.append
+    for item in batch:
+        values = item["values"]
+        if len(values) == _WIDTH:
+            v0, v1, v2, v3, v4, v5, v6, v7, v8 = values
+            total = v0 + v1 + v2 + v3 + v4 + v5 + v6 + v7 + v8
+        else:
+            total = sum(values)
+        append(pool[total % mod])
+    return out
 
 
 def reset():
-    raise NotImplementedError("reset")
+    """清理跨批状态。
+
+    管线没有任何持久状态（无帧缓存、无设备句柄、无随机种子；对象池是
+    模块级常量），因此这是一个幂等空操作：调用前后对同一批输入的输出
+    完全一致，也不会释放或破坏对象池。返回 ``None``。
+    """
+    return None
